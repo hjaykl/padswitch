@@ -4,12 +4,23 @@ A macOS menu bar app that moves a Bluetooth trackpad between Macs along with
 your keyboard. Built for keyboards with multiple Bluetooth profiles (like the
 MoErgo Go60) and an Apple Magic Trackpad.
 
-Run it on every Mac. Each one acts on its own; the Macs never talk to each other:
+Run it on every Mac. Each one acts on its own; the Macs never talk to each other.
 
-- **Keyboard switches to this Mac:** connect the trackpad. It retries every 2s
+Keyboards like the Go60 stay connected to every profile at once, so the
+keyboard announces switches itself. Make each Bluetooth profile key a macro:
+
+```
+⌃⌥⌘F20   (sent to the Mac you're leaving)
+wait 100ms
+BT_SEL n
+wait 100ms
+⌃⌥⌘F19   (sent to the Mac you're switching to)
+```
+
+- **⌃⌥⌘F19, switched to this Mac:** connect the trackpad. It retries every 2s
   during the handover, then after 30s, 1m, 2m and every 5m, and gives up after
-  30 minutes. Waking from sleep or clicking Claim Now starts over.
-- **Keyboard switches away:** disconnect the trackpad, and keep it
+  30 minutes. Clicking Claim Now, or waking from sleep while the keyboard is on this Mac, starts over.
+- **⌃⌥⌘F20, switched away:** disconnect the trackpad, and keep it
   disconnected briefly so it doesn't jump straight back.
 
 ## Install

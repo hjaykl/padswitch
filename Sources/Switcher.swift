@@ -30,14 +30,15 @@ struct ActivityEvent: Identifiable {
     let failure: Bool
 }
 
-/// Watches the keyboard and moves the trackpad to follow it.
+/// Moves the trackpad to whichever Mac the keyboard is typing on.
 ///
-/// Each Mac acts only on itself:
-///   keyboard arrives -> try to connect the trackpad every 2s for `timeout`
-///                       (the handover), then after 30s, 1m, 2m and every
-///                       5m, giving up after 30 minutes
-///   keyboard leaves  -> disconnect the trackpad, and keep it disconnected for
-///                       the timeout (it likes to reconnect to its last host)
+/// The keyboard announces switches with hotkeys (see Hotkeys); each Mac acts
+/// only on itself:
+///   arrive -> try to connect the trackpad every 2s for `timeout` (the
+///             handover), then after 30s, 1m, 2m and every 5m, giving up
+///             after 30 minutes
+///   leave  -> disconnect the trackpad, and keep it disconnected for the
+///             timeout (it likes to reconnect to its last host)
 @MainActor @Observable
 final class Switcher {
     // MARK: settings (persisted)
@@ -47,6 +48,8 @@ final class Switcher {
     var trackpadAddress: String { didSet { save(trackpadAddress, "trackpadAddress") } }
     var timeout: Double { didSet { save(timeout, "timeout") } }
     var autoSwitch: Bool { didSet { save(autoSwitch, "autoSwitch") } }
+    /// Whether the keyboard last announced it's typing on this Mac.
+    private(set) var active: Bool { didSet { save(active, "active") } }
     var notifyMode: NotifyMode {
         didSet {
             save(notifyMode.rawValue, "notifyMode")
@@ -77,7 +80,7 @@ final class Switcher {
     @ObservationIgnored private let connector = Connector()
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var ticks = 0
-    @ObservationIgnored private var lastPresent: Bool?
+    @ObservationIgnored private var hotkeys: Hotkeys?
     @ObservationIgnored private var claimStarted: Date?
     @ObservationIgnored private var backoffStep = 0
     @ObservationIgnored private var releaseUntil: Date?
@@ -91,6 +94,7 @@ final class Switcher {
         timeout = defaults.object(forKey: "timeout") as? Double ?? 20
         autoSwitch = defaults.object(forKey: "autoSwitch") as? Bool ?? true
         notifyMode = NotifyMode(rawValue: defaults.string(forKey: "notifyMode") ?? "") ?? .failures
+        active = defaults.object(forKey: "active") as? Bool ?? false
 
         if notifyMode != .off { requestNotificationPermission() }
         let names = Devices.paired().compactMap(\.name)
@@ -106,6 +110,10 @@ final class Switcher {
         ws.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.didWake() }
         }
+        hotkeys = Hotkeys(
+            arrive: { [weak self] in MainActor.assumeIsolated { self?.keyboardArrived() } },
+            leave: { [weak self] in MainActor.assumeIsolated { self?.keyboardLeft() } })
+        resumeIfActive()
         tick()
     }
 
@@ -113,6 +121,23 @@ final class Switcher {
 
     func claim() { startClaim(); tick() }
     func release() { startRelease(); tick() }
+
+    func keyboardArrived() {
+        active = true
+        record("\(keyboardName) switched to this Mac")
+        if autoSwitch { claim() }
+    }
+
+    func keyboardLeft() {
+        active = false
+        record("\(keyboardName) switched away")
+        if autoSwitch { release() }
+    }
+
+    /// On launch and wake: if the keyboard was last typing here, get the trackpad back.
+    private func resumeIfActive() {
+        if autoSwitch && active && !(trackpadDevice()?.isConnected() ?? false) { startClaim() }
+    }
 
     private func startClaim() {
         problem = nil
@@ -140,9 +165,7 @@ final class Switcher {
     }
 
     private func didWake() {
-        // The keyboard usually reconnects a few seconds after wake, which
-        // starts a claim by itself; this covers it already being here.
-        if autoSwitch && keyboardPresent && !trackpadConnected { startClaim() }
+        resumeIfActive()
     }
 
     func trackpadDevice() -> IOBluetoothDevice? {
@@ -183,18 +206,6 @@ final class Switcher {
             set(\.keyboardBattery, present ? Devices.battery(product: keyboardName) : nil)
             set(\.trackpadBattery, connected
                 ? Devices.battery(product: "Trackpad", address: tp?.addressString) : nil)
-        }
-
-        // Keyboard transitions
-        if present != lastPresent {
-            let previous = lastPresent
-            lastPresent = present
-            if previous != nil {
-                record(present ? "\(keyboardName) arrived" : "\(keyboardName) left")
-                if autoSwitch { present ? startClaim() : startRelease() }
-            } else if present && !connected && autoSwitch {
-                startClaim()  // launched with the keyboard already here
-            }
         }
 
         // Claiming
@@ -240,10 +251,10 @@ final class Switcher {
         }
     }
 
-    static let logURL = FileManager.default.homeDirectoryForCurrentUser
+    nonisolated static let logURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent("Library/Logs/PadSwitch.log")
 
-    static func writeLog(_ text: String) {
+    nonisolated static func writeLog(_ text: String) {
         let line = "\(Date().ISO8601Format()) \(text)\n"
         print(line, terminator: ""); fflush(stdout)
         guard let data = line.data(using: .utf8) else { return }

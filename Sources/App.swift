@@ -27,12 +27,13 @@ extension Switcher {
         case .backingOff: return "keyboard.badge.eye"
         case .idle: break
         }
-        return keyboardPresent ? "keyboard.fill" : "keyboard"
+        return active ? "keyboard.fill" : "keyboard"
     }
 
     var keyboardLine: String {
-        guard let k = keyboard.first else { return "\(keyboardName): on another device" }
-        return "\(keyboardName): connected via \(k.transportLabel)" + percent(keyboardBattery)
+        guard let k = keyboard.first else { return "\(keyboardName): not connected" }
+        return "\(keyboardName): " + (active ? "typing here" : "on another Mac")
+            + " (\(k.transportLabel))" + percent(keyboardBattery)
     }
 
     var trackpadLine: String {
@@ -113,6 +114,15 @@ struct SettingsView: View {
                         Text(d.name).tag(d.address)
                     }
                 }
+            }
+            Section {
+                LabeledContent("Switched to this Mac", value: Hotkeys.arriveLabel)
+                LabeledContent("Switched away", value: Hotkeys.leaveLabel)
+            } header: {
+                Text("Keyboard signals")
+            } footer: {
+                Text("Make each profile key on your keyboard a macro: \(Hotkeys.leaveLabel), wait, "
+                    + "switch profile, wait, \(Hotkeys.arriveLabel).")
             }
             Section("Switching") {
                 Stepper("Fast retries for \(Int(switcher.timeout))s",
