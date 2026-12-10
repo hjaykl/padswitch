@@ -32,13 +32,15 @@ struct ActivityEvent: Identifiable {
 
 /// Moves the trackpad to whichever Mac the keyboard is typing on.
 ///
-/// The keyboard announces switches with hotkeys (see Hotkeys); each Mac acts
-/// only on itself:
-///   arrive -> try to connect the trackpad every 2s for `timeout` (the
-///             handover), then after 30s, 1m, 2m and every 5m, giving up
-///             after 30 minutes
-///   leave  -> disconnect the trackpad, and keep it disconnected for the
-///             timeout (it likes to reconnect to its last host)
+/// Apple trackpads keep a pairing with only one Mac at a time, so a switch
+/// re-pairs it. The keyboard announces switches with hotkeys (see Hotkeys),
+/// which also orders the handover: the old Mac lets go before the new one
+/// takes it. Each Mac acts only on itself:
+///   leave  -> delete this Mac's pairing (frees the trackpad), and keep it
+///             disconnected for the timeout
+///   arrive -> connect if this Mac still holds a working pairing, otherwise
+///             pair over Bluetooth; retry every 2s for `timeout`, then after
+///             30s, 1m, 2m and every 5m, giving up after 30 minutes
 @MainActor @Observable
 final class Switcher {
     // MARK: settings (persisted)
@@ -46,6 +48,9 @@ final class Switcher {
     var keyboardName: String { didSet { save(keyboardName, "keyboardName") } }
     /// Empty means "first paired device with Trackpad in its name".
     var trackpadAddress: String { didSet { save(trackpadAddress, "trackpadAddress") } }
+    /// Last trackpad seen in Automatic mode. Needed because the trackpad drops
+    /// out of the paired list once another Mac takes it.
+    @ObservationIgnored private var knownTrackpad: String { didSet { save(knownTrackpad, "knownTrackpad") } }
     var timeout: Double { didSet { save(timeout, "timeout") } }
     var autoSwitch: Bool { didSet { save(autoSwitch, "autoSwitch") } }
     /// Whether the keyboard last announced it's typing on this Mac.
@@ -62,7 +67,9 @@ final class Switcher {
     private(set) var keyboard: [Devices.HID] = []
     private(set) var keyboardBattery: Int?
     private(set) var trackpadName: String?
+    /// Connected with input working, not just a Bluetooth link.
     private(set) var trackpadConnected = false
+    private(set) var trackpadPaired = false
     private(set) var trackpadBattery: Int?
     private(set) var phase = ClaimPhase.idle
     private(set) var problem: String?
@@ -78,6 +85,10 @@ final class Switcher {
 
     @ObservationIgnored private let defaults = UserDefaults.standard
     @ObservationIgnored private let connector = Connector()
+    @ObservationIgnored private let pairer = Pairer()
+    @ObservationIgnored private var attemptIsPair = false
+    /// Set when this Mac's pairing looks stale: the next attempt re-pairs.
+    @ObservationIgnored private var needPair = false
     @ObservationIgnored private var timer: Timer?
     @ObservationIgnored private var ticks = 0
     @ObservationIgnored private var hotkeys: Hotkeys?
@@ -95,6 +106,7 @@ final class Switcher {
     init() {
         keyboardName = defaults.string(forKey: "keyboardName") ?? "Go60"
         trackpadAddress = defaults.string(forKey: "trackpadAddress") ?? ""
+        knownTrackpad = defaults.string(forKey: "knownTrackpad") ?? ""
         timeout = defaults.object(forKey: "timeout") as? Double ?? 20
         autoSwitch = defaults.object(forKey: "autoSwitch") as? Bool ?? true
         notifyMode = NotifyMode(rawValue: defaults.string(forKey: "notifyMode") ?? "") ?? .failures
@@ -140,7 +152,8 @@ final class Switcher {
 
     /// On launch and wake: if the keyboard was last typing here, get the trackpad back.
     private func resumeIfActive() {
-        if autoSwitch && active && !(trackpadDevice()?.isConnected() ?? false) { startClaim() }
+        let hid = trackpadDevice()?.addressString.map(Devices.hidPresent) ?? false
+        if autoSwitch && active && !hid { startClaim() }
     }
 
     private func startClaim() {
@@ -149,12 +162,14 @@ final class Switcher {
         backoffStep = 0
         releaseUntil = nil
         nextAttempt = .distantPast
+        needPair = false
         phase = .handover
     }
 
     private func stopClaim() {
         phase = .idle
         attemptStarted = nil
+        pairer.cancel()
     }
 
     private func startRelease() {
@@ -174,10 +189,27 @@ final class Switcher {
     }
 
     func trackpadDevice() -> IOBluetoothDevice? {
-        if !trackpadAddress.isEmpty {
-            return Devices.paired().first { $0.addressString == trackpadAddress }
+        if !trackpadAddress.isEmpty { return IOBluetoothDevice(addressString: trackpadAddress) }
+        if let d = Devices.paired().first(where: { ($0.name ?? "").localizedCaseInsensitiveContains("trackpad") }),
+           let a = d.addressString {
+            if knownTrackpad != a { knownTrackpad = a }
+            return d
         }
-        return Devices.paired().first { ($0.name ?? "").localizedCaseInsensitiveContains("trackpad") }
+        return knownTrackpad.isEmpty ? nil : IOBluetoothDevice(addressString: knownTrackpad)
+    }
+
+    /// Deletes this Mac's pairing, which frees an Apple trackpad for another
+    /// Mac. `remove` is undocumented; without it, just disconnect.
+    @discardableResult
+    private func unpair(_ d: IOBluetoothDevice) -> Bool {
+        let sel = Selector(("remove"))
+        guard d.responds(to: sel) else {
+            d.closeConnection()
+            Self.writeLog("· can't unpair on this macOS, only disconnected")
+            return false
+        }
+        d.perform(sel)
+        return true
     }
 
     // MARK: loop
@@ -220,14 +252,15 @@ final class Switcher {
         }
 
         set(\.keyboard, kb)
-        set(\.trackpadName, tp?.name)
-        set(\.trackpadConnected, connected)
-        if connected { set(\.problem, nil) }
-        if tp != nil && problem == Self.notPaired { problem = nil }  // however it got connected, the problem is gone
+        set(\.trackpadName, tp.map { $0.name ?? "Trackpad" })
+        set(\.trackpadConnected, hid)
+        set(\.trackpadPaired, tp?.isPaired() ?? false)
+        if hid { set(\.problem, nil) }  // however it got connected, the problem is gone
+        if tp != nil && problem == Self.notPaired { problem = nil }
 
         if changed || ticks % 30 == 1 {
             set(\.keyboardBattery, present ? Devices.battery(product: keyboardName) : nil)
-            set(\.trackpadBattery, connected
+            set(\.trackpadBattery, hid
                 ? Devices.battery(product: "Trackpad", address: tp?.addressString) : nil)
         }
 
@@ -239,12 +272,24 @@ final class Switcher {
                 return
             }
             let elapsed = now.timeIntervalSince(claimStarted ?? now)
-            if connected && elapsed >= 1 {
+            let attemptAge = attemptStarted.map { now.timeIntervalSince($0) }
+            if hid && elapsed >= 1 {
                 record("Trackpad connected (\(Int(elapsed.rounded()))s)", notify: .all)
                 problem = nil
                 stopClaim()
-            } else if let start = attemptStarted, now.timeIntervalSince(start) < 15 {
+            } else if connected && !hid && !attemptIsPair,
+                      let since = connectedSince, now.timeIntervalSince(since) >= 6 {
+                // The symptom of a stale pairing: link up, but no input.
+                Self.writeLog("· link up but no input for 6s, will re-pair")
+                tp.closeConnection()
+                needPair = true
+                attemptFinished()
+            } else if let age = attemptAge, age < (attemptIsPair ? 30 : 15) {
                 // waiting on an attempt in flight
+            } else if attemptAge != nil && attemptIsPair {
+                Self.writeLog("· pairing stalled, cancelling")
+                pairer.cancel()
+                attemptFinished()
             } else if elapsed >= timeout + Self.giveUpAfter {
                 problem = "Trackpad not found"
                 record("Stopped looking for trackpad after \(Int(Self.giveUpAfter / 60)) min", failure: true)
@@ -255,15 +300,15 @@ final class Switcher {
                 phase = .backingOff
                 nextAttempt = now + Self.backoff[0]
             } else if now >= nextAttempt {
-                attemptStarted = now
-                let r = connector.connect(tp) { [weak self] status in
-                    MainActor.assumeIsolated {
-                        Self.writeLog("· connect finished: \(Self.code(status))")
-                        self?.attemptFinished()
-                    }
+                if tp.isPaired() && needPair {
+                    unpair(tp)
+                    Self.writeLog("· removed this Mac's stale pairing")
+                    nextAttempt = now + 1  // pair on the next tick
+                } else if tp.isPaired() {
+                    startConnect(tp)
+                } else {
+                    startPair(tp)
                 }
-                Self.writeLog("· connect attempt: \(Self.code(r))")
-                if r != kIOReturnSuccess { attemptFinished() }
             }
         }
 
@@ -272,13 +317,14 @@ final class Switcher {
             if now >= until {
                 Self.writeLog("· release window over (\(bounces) bounce\(bounces == 1 ? "" : "s"))")
                 releaseUntil = nil
+            } else if !releaseLogged, let tp, connected || tp.isPaired() {
+                let unpaired = unpair(tp)
+                record(unpaired ? "Trackpad released (unpaired)" : "Trackpad released")
+                releaseLogged = true
             } else if connected, let tp {
                 let r = tp.closeConnection()
-                if !releaseLogged { record("Trackpad released"); releaseLogged = true }
-                else {
-                    bounces += 1
-                    Self.writeLog("· trackpad came back here, disconnecting again (#\(bounces), \(Self.code(r)))")
-                }
+                bounces += 1
+                Self.writeLog("· trackpad came back here, disconnecting again (#\(bounces), \(Self.code(r)))")
             }
         }
     }
@@ -301,7 +347,7 @@ final class Switcher {
         r == kIOReturnSuccess ? "ok" : String(format: "0x%08x", UInt32(bitPattern: r))
     }
 
-    static let notPaired = "Trackpad isn't paired with this Mac"
+    static let notPaired = "No trackpad found. Pair it with this Mac once."
     static let noPermission = "Bluetooth access not allowed"
 
     /// Creating a CBCentralManager is what makes macOS show the permission prompt.
@@ -310,8 +356,42 @@ final class Switcher {
         if central == nil { central = CBCentralManager() }
     }
 
+    private func startConnect(_ tp: IOBluetoothDevice) {
+        attemptStarted = Date()
+        attemptIsPair = false
+        let r = connector.connect(tp) { [weak self] status in
+            MainActor.assumeIsolated {
+                Self.writeLog("· connect finished: \(Self.code(status))")
+                // A paired Mac that can't connect may hold a stale pairing.
+                if status != kIOReturnSuccess { self?.needPair = true }
+                self?.attemptFinished()
+            }
+        }
+        Self.writeLog("· connect attempt: \(Self.code(r))")
+        if r != kIOReturnSuccess { needPair = true; attemptFinished() }
+    }
+
+    private func startPair(_ tp: IOBluetoothDevice) {
+        attemptStarted = Date()
+        attemptIsPair = true
+        let r = pairer.start(tp) { [weak self] status in
+            MainActor.assumeIsolated {
+                Self.writeLog("· pairing finished: \(Self.code(status))")
+                guard let self else { return }
+                if status == kIOReturnSuccess {
+                    self.needPair = false
+                    if !tp.isConnected() { tp.openConnection() }
+                }
+                self.attemptFinished()
+            }
+        }
+        Self.writeLog("· pairing started: \(Self.code(r))")
+        if r != kIOReturnSuccess { attemptFinished() }
+    }
+
     private func attemptFinished() {
         attemptStarted = nil
+        attemptIsPair = false
         switch phase {
         case .handover:
             nextAttempt = Date() + 2

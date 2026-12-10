@@ -37,12 +37,12 @@ extension Switcher {
     }
 
     var trackpadLine: String {
-        guard trackpadName != nil else { return "Trackpad: not paired with this Mac" }
+        guard trackpadName != nil else { return "Trackpad: not set up" }
         if trackpadConnected { return "Trackpad: connected" + percent(trackpadBattery) }
         switch phase {
         case .handover: return "Trackpad: connecting…"
         case .backingOff: return "Trackpad: not found, retrying"
-        case .idle: return "Trackpad: not connected"
+        case .idle: return trackpadPaired ? "Trackpad: not connected" : "Trackpad: on another Mac"
         }
     }
 

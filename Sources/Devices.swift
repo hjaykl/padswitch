@@ -106,3 +106,45 @@ final class Connector: NSObject {
         c?(status)
     }
 }
+
+/// Pairs a device over Bluetooth, answering the prompts Apple's Magic
+/// accessories raise (PIN 0000, or a just-works confirmation).
+final class Pairer: NSObject, IOBluetoothDevicePairDelegate {
+    private var pair: IOBluetoothDevicePair?
+    private var completion: ((IOReturn) -> Void)?
+
+    /// Returns the immediate result; `completion` runs later only if that was success.
+    func start(_ device: IOBluetoothDevice, completion: @escaping (IOReturn) -> Void) -> IOReturn {
+        cancel()
+        guard let p = IOBluetoothDevicePair(device: device) else { return kIOReturnError }
+        p.delegate = self
+        pair = p
+        self.completion = completion
+        let r = p.start()
+        if r != kIOReturnSuccess { pair = nil; self.completion = nil }
+        return r
+    }
+
+    func cancel() {
+        pair?.stop()
+        pair = nil
+        completion = nil
+    }
+
+    func devicePairingPINCodeRequest(_ sender: Any!) {
+        var pin = BluetoothPINCode()
+        pin.data.0 = 0x30; pin.data.1 = 0x30; pin.data.2 = 0x30; pin.data.3 = 0x30  // "0000"
+        (sender as? IOBluetoothDevicePair)?.replyPINCode(4, pinCode: &pin)
+    }
+
+    func devicePairingUserConfirmationRequest(_ sender: Any!, numericValue: BluetoothNumericValue) {
+        (sender as? IOBluetoothDevicePair)?.replyUserConfirmation(true)
+    }
+
+    func devicePairingFinished(_ sender: Any!, error: IOReturn) {
+        let c = completion
+        pair = nil
+        completion = nil
+        c?(error)
+    }
+}

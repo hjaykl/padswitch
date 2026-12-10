@@ -17,11 +17,15 @@ wait 100ms
 ⌃⌥⌘F19   (sent to the Mac you're switching to)
 ```
 
-- **⌃⌥⌘F19, switched to this Mac:** connect the trackpad. It retries every 2s
+- **⌃⌥⌘F19, switched to this Mac:** connect the trackpad, pairing it over Bluetooth if this Mac doesn't hold its pairing. It retries every 2s
   during the handover, then after 30s, 1m, 2m and every 5m, and gives up after
   30 minutes. Clicking Claim Now, or waking from sleep while the keyboard is on this Mac, starts over.
-- **⌃⌥⌘F20, switched away:** disconnect the trackpad, and keep it
-  disconnected briefly so it doesn't jump straight back.
+- **⌃⌥⌘F20, switched away:** delete this Mac's pairing with the trackpad,
+  which frees it for the other Mac.
+
+Apple trackpads keep a pairing with only one Mac at a time, so every switch
+re-pairs. Deleting a pairing uses an undocumented macOS method, which a future
+macOS could remove.
 
 ## Install
 
