@@ -27,6 +27,17 @@ enum Devices {
         return found.sorted { $0.product < $1.product }
     }
 
+    /// Whether a Bluetooth HID device with this address is attached, i.e. its
+    /// input channel is up (Apple devices put the address in SerialNumber).
+    static func hidPresent(address: String) -> Bool {
+        let want = normalise(address)
+        var found = false
+        forEach(serviceClass: kIOHIDDeviceKey) { s in
+            if string(s, kIOHIDSerialNumberKey).map(normalise) == want { found = true }
+        }
+        return found
+    }
+
     /// Battery percentage reported for a device, matched by Bluetooth address
     /// when given, otherwise by product name.
     static func battery(product name: String, address: String? = nil) -> Int? {
@@ -35,8 +46,10 @@ enum Devices {
         for cls in ["AppleDeviceManagementHIDEventService", kIOHIDDeviceKey] {
             forEach(serviceClass: cls) { s in
                 guard result == nil else { return }
-                let addrMatch = want != nil && string(s, "DeviceAddress").map(normalise) == want
-                let nameMatch = string(s, kIOHIDProductKey)?.localizedCaseInsensitiveContains(name) ?? false
+                let addr = (string(s, "DeviceAddress") ?? string(s, kIOHIDSerialNumberKey)).map(normalise)
+                let addrMatch = want != nil && addr == want
+                let nameMatch = want == nil
+                    && (string(s, kIOHIDProductKey)?.localizedCaseInsensitiveContains(name) ?? false)
                 guard addrMatch || nameMatch else { return }
                 let v = IORegistryEntrySearchCFProperty(
                     s, kIOServicePlane, "BatteryPercent" as CFString, kCFAllocatorDefault,

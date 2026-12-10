@@ -85,6 +85,10 @@ final class Switcher {
     @ObservationIgnored private var backoffStep = 0
     @ObservationIgnored private var releaseUntil: Date?
     @ObservationIgnored private var releaseLogged = false
+    @ObservationIgnored private var bounces = 0
+    @ObservationIgnored private var lastConnected: Bool?
+    @ObservationIgnored private var lastHID: Bool?
+    @ObservationIgnored private var connectedSince: Date?
     @ObservationIgnored private var attemptStarted: Date?
     @ObservationIgnored private var nextAttempt = Date.distantPast
 
@@ -157,6 +161,7 @@ final class Switcher {
         stopClaim()
         releaseUntil = Date() + max(timeout, 10)
         releaseLogged = false
+        bounces = 0
     }
 
     private func willSleep() {
@@ -196,6 +201,24 @@ final class Switcher {
         let connected = tp?.isConnected() ?? false
         let changed = kb != keyboard || connected != trackpadConnected
 
+        // Diagnostics: the Bluetooth link and the HID (input) device are separate;
+        // the link can be up while no input arrives.
+        let hid = tp?.addressString.map(Devices.hidPresent) ?? false
+        if connected != lastConnected {
+            if lastConnected != nil {
+                if connected { connectedSince = now; Self.writeLog("· trackpad link up") }
+                else {
+                    let held = connectedSince.map { " after \(Int(now.timeIntervalSince($0)))s" } ?? ""
+                    Self.writeLog("· trackpad link down\(held)")
+                }
+            }
+            lastConnected = connected
+        }
+        if hid != lastHID {
+            if lastHID != nil { Self.writeLog("· trackpad input device \(hid ? "appeared" : "gone")") }
+            lastHID = hid
+        }
+
         set(\.keyboard, kb)
         set(\.trackpadName, tp?.name)
         set(\.trackpadConnected, connected)
@@ -216,7 +239,7 @@ final class Switcher {
                 return
             }
             let elapsed = now.timeIntervalSince(claimStarted ?? now)
-            if connected {
+            if connected && elapsed >= 1 {
                 record("Trackpad connected (\(Int(elapsed.rounded()))s)", notify: .all)
                 problem = nil
                 stopClaim()
@@ -233,9 +256,13 @@ final class Switcher {
                 nextAttempt = now + Self.backoff[0]
             } else if now >= nextAttempt {
                 attemptStarted = now
-                let r = connector.connect(tp) { [weak self] _ in
-                    MainActor.assumeIsolated { self?.attemptFinished() }
+                let r = connector.connect(tp) { [weak self] status in
+                    MainActor.assumeIsolated {
+                        Self.writeLog("· connect finished: \(Self.code(status))")
+                        self?.attemptFinished()
+                    }
                 }
+                Self.writeLog("· connect attempt: \(Self.code(r))")
                 if r != kIOReturnSuccess { attemptFinished() }
             }
         }
@@ -243,10 +270,15 @@ final class Switcher {
         // Releasing
         if let until = releaseUntil {
             if now >= until {
+                Self.writeLog("· release window over (\(bounces) bounce\(bounces == 1 ? "" : "s"))")
                 releaseUntil = nil
             } else if connected, let tp {
-                tp.closeConnection()
+                let r = tp.closeConnection()
                 if !releaseLogged { record("Trackpad released"); releaseLogged = true }
+                else {
+                    bounces += 1
+                    Self.writeLog("· trackpad came back here, disconnecting again (#\(bounces), \(Self.code(r)))")
+                }
             }
         }
     }
@@ -263,6 +295,10 @@ final class Switcher {
         } else {
             try? data.write(to: logURL)
         }
+    }
+
+    nonisolated static func code(_ r: IOReturn) -> String {
+        r == kIOReturnSuccess ? "ok" : String(format: "0x%08x", UInt32(bitPattern: r))
     }
 
     static let notPaired = "Trackpad isn't paired with this Mac"
